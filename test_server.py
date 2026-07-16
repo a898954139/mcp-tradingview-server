@@ -11,7 +11,7 @@ from tradingview_server import (
 )
 
 
-async def test_server():
+async def run_manual_smoke():
     print("Testing MCP TradingView Server\n")
     
     # Test 1: Get all indicators
@@ -89,4 +89,4 @@ async def test_server():
 
 
 if __name__ == "__main__":
-    asyncio.run(test_server())
+    asyncio.run(run_manual_smoke())
