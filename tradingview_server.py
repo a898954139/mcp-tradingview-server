@@ -1,22 +1,118 @@
 #!/usr/bin/env python3
 """MCP server for TradingView indicators using tradingview_scraper."""
 
+from __future__ import annotations
+
 import argparse
+import asyncio
 import logging
 import os
+from dataclasses import dataclass
 from datetime import datetime
+from threading import RLock
 from typing import Any, Dict, List, Optional
 
 from fastmcp import FastMCP
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 
-from tradingview_scraper.symbols.technicals import Indicators
-from tradingview_scraper.symbols.stream import Streamer
+try:
+    from tradingview_scraper.symbols.technicals import Indicators
+except ImportError:
+    Indicators = None  # type: ignore[assignment,misc]
+
+try:
+    from tv_ohlcv import HistoricalInputError, fetch_ohlcv
+except ImportError:
+    HistoricalInputError = ValueError  # type: ignore[assignment,misc]
+    fetch_ohlcv = None  # type: ignore[assignment]
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # Initialize FastMCP server with a stable identifier Claude expects
 mcp = FastMCP("tradingview")
+
+
+@dataclass(frozen=True)
+class ReadinessSnapshot:
+    """The last known state of the provider prerequisite."""
+
+    provider_available: bool
+    reason: str | None = None
+
+
+class _ReadinessState:
+    """Thread-safe provider state used by the bounded readiness route.
+
+    The server creates a provider client per request, so readiness does not
+    perform a startup network call. Import availability is the initial state;
+    provider calls update the state after they complete.
+    """
+
+    def __init__(self, *, provider_available: bool, reason: str | None = None) -> None:
+        self._lock = RLock()
+        self._snapshot = ReadinessSnapshot(provider_available, reason)
+
+    def snapshot(self) -> ReadinessSnapshot:
+        with self._lock:
+            return self._snapshot
+
+    def set(self, provider_available: bool, *, reason: str | None = None) -> None:
+        with self._lock:
+            self._snapshot = ReadinessSnapshot(provider_available, reason)
+
+
+def _provider_dependencies_available() -> bool:
+    return Indicators is not None and fetch_ohlcv is not None
+
+
+_initial_provider_readiness = _provider_dependencies_available()
+readiness_state = _ReadinessState(
+    provider_available=_initial_provider_readiness,
+    reason=None
+    if _initial_provider_readiness
+    else "provider_dependency_unavailable",
+)
+
+
+def set_provider_readiness(available: bool, *, reason: str | None = None) -> None:
+    """Set provider readiness for deterministic probes and lifecycle hooks."""
+    if available and not _provider_dependencies_available():
+        available = False
+        reason = "provider_dependency_unavailable"
+    readiness_state.set(available, reason=reason)
+
+
+def _provider_failure_reason() -> str:
+    return (
+        "provider_dependency_unavailable"
+        if not _provider_dependencies_available()
+        else "provider_request_failed"
+    )
+
+
+@mcp.custom_route("/health", methods=["GET"], name="health")
+async def health_check(_: Request) -> Response:
+    """Return a liveness response for headless deployment checks."""
+    return JSONResponse({"service": "tradingview", "status": "ok"})
+
+
+@mcp.custom_route("/ready", methods=["GET"], name="readiness")
+async def readiness_check(_: Request) -> Response:
+    """Return last-known provider readiness without opening a network call."""
+    snapshot = readiness_state.snapshot()
+    ready = snapshot.provider_available
+    payload: dict[str, Any] = {
+        "service": "tradingview",
+        "status": "ready" if ready else "not_ready",
+        "transport": "headless",
+        "provider": "tradingview",
+        "provider_status": "available" if ready else "unavailable",
+    }
+    if snapshot.reason:
+        payload["reason"] = snapshot.reason
+    return JSONResponse(payload, status_code=200 if ready else 503)
 
 
 @mcp.tool
@@ -58,6 +154,7 @@ async def get_indicators(
         )
         
         logger.info(f"Successfully fetched indicators for {symbol}")
+        set_provider_readiness(True)
         return {
             "success": True,
             "symbol": symbol,
@@ -65,8 +162,9 @@ async def get_indicators(
             "timeframe": timeframe,
             "indicators": indicators
         }
-        
+
     except Exception as e:
+        set_provider_readiness(False, reason=_provider_failure_reason())
         logger.error(f"Error fetching indicators for {symbol}: {str(e)}")
         return {
             "success": False,
@@ -132,6 +230,7 @@ async def get_specific_indicators(
                     filtered_indicators[key] = value
         
         logger.info(f"Successfully fetched {len(filtered_indicators)} indicators for {symbol}")
+        set_provider_readiness(True)
         return {
             "success": True,
             "symbol": symbol,
@@ -142,6 +241,7 @@ async def get_specific_indicators(
         }
         
     except Exception as e:
+        set_provider_readiness(False, reason=_provider_failure_reason())
         logger.error(f"Error fetching indicators for {symbol}: {str(e)}")
         return {
             "success": False,
@@ -175,20 +275,18 @@ async def get_historical_data(
     """
     try:
         logger.info(f"Starting OHLCV data collection for {symbol} on {exchange} ({timeframe})")
+
+        if fetch_ohlcv is None:
+            raise RuntimeError("TradingView provider is unavailable")
         
-        # Always use export=True to get processed data, then optionally delete the file
-        streamer = Streamer(export_result=True, export_type='json')
-        
-        # Stream data using the native timeframe support
-        result = streamer.stream(
-            exchange=exchange,
-            symbol=symbol,
-            timeframe=timeframe,
-            numb_price_candles=max_records
+        result = await asyncio.to_thread(
+            fetch_ohlcv,
+            symbol,
+            exchange,
+            timeframe,
+            max_records,
         )
-        
-        # Extract OHLC data from the result
-        ohlcv_data = result.get('ohlc', [])
+        ohlcv_data = result.get("data", [])
         
         # Handle export file
         export_filename = None
@@ -203,18 +301,35 @@ async def get_historical_data(
             pass
         
         logger.info(f"Successfully collected {len(ohlcv_data)} {timeframe} candles for {symbol}")
+        set_provider_readiness(True)
         
         return {
             "success": True,
-            "symbol": symbol,
-            "exchange": exchange,
-            "timeframe": timeframe,
-            "records_collected": len(ohlcv_data),
-            "data": ohlcv_data,
+            **result,
             "export_file": export_filename
         }
-        
+
+    except HistoricalInputError as e:
+        logger.error(f"Error collecting OHLCV data for {symbol}: {str(e)}")
+        return {
+            "success": False,
+            "symbol": symbol,
+            "exchange": exchange,
+            "error": str(e)
+        }
+
+    except ValueError as e:
+        set_provider_readiness(False, reason=_provider_failure_reason())
+        logger.error(f"Error collecting OHLCV data for {symbol}: {str(e)}")
+        return {
+            "success": False,
+            "symbol": symbol,
+            "exchange": exchange,
+            "error": str(e)
+        }
+
     except Exception as e:
+        set_provider_readiness(False, reason=_provider_failure_reason())
         logger.error(f"Error collecting OHLCV data for {symbol}: {str(e)}")
         return {
             "success": False,
@@ -264,8 +379,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     )
     parser.add_argument(
         "--host",
-        default=os.getenv("FASTMCP_HOST", "0.0.0.0"),
-        help="Bind host for SSE/HTTP transports",
+        default=os.getenv("FASTMCP_HOST", "127.0.0.1"),
+        help="Bind host for SSE/HTTP transports (default: 127.0.0.1)",
     )
     parser.add_argument(
         "--port",

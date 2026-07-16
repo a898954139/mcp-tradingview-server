@@ -22,10 +22,10 @@ FastMCP v2 server that exposes TradingView technical indicators and OHLCV data t
 ## Running
 
 - Stdio (Claude default): `uv run mcp-tradingview`
-- SSE service: `uv run mcp-tradingview --transport sse --host 0.0.0.0 --port 8000`
-- HTTP service: `uv run mcp-tradingview --transport http --host 0.0.0.0 --port 8000 --path /mcp`
+- SSE service (loopback default): `uv run mcp-tradingview --transport sse --port 8000`
+- HTTP service (loopback default): `uv run mcp-tradingview --transport http --port 8000 --path /mcp`
 
-`FASTMCP_HOST`, `FASTMCP_PORT`, and `FASTMCP_PATH` environment variables override the bind settings when present.
+`FASTMCP_HOST`, `FASTMCP_PORT`, and `FASTMCP_PATH` environment variables override the bind settings when present. The HTTP/SSE default is `127.0.0.1`; use an explicit `--host` or `FASTMCP_HOST` only when a private network or authenticated reverse proxy is in place. See [deployment security](docs/deployment.md).
 
 ## Tools
 
@@ -90,7 +90,7 @@ Alternative with uv run:
   "mcpServers": {
     "tradingview": {
       "command": "uv",
-      "args": ["run", "mcp-tradingview", "--transport", "http", "--host", "0.0.0.0", "--port", "8001", "--path", "/mcp"],
+      "args": ["run", "mcp-tradingview", "--transport", "http", "--port", "8001", "--path", "/mcp"],
       "cwd": "/absolute/path/to/mcp-tradingview-server"
     }
   }
